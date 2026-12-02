@@ -28,6 +28,8 @@ assumptions before any feature code is written.
    are never handed to an unprotected xochitl.
 5. **Normal notebooks keep working.** Sync of every other document is
    unaffected.
+6. **Strict mode (v1).** While an airgapped notebook is open, Wi-Fi is off.
+   It's a setting, on by default (§4.7).
 
 ### Non-goals for v1
 
@@ -39,9 +41,8 @@ assumptions before any feature code is written.
   any file as root.
 - Encrypting notebooks at rest beyond the Paper Pro's own `/home`
   encryption. This could be a later addition; see §9.
-- A true radio-level air gap. The device stays online; "airgapped" here means
-  "excluded from every cloud path". A *strict mode* that turns the radio off
-  while an airgapped notebook is open is an optional extra (Milestone 5).
+- A true radio-level air gap at all times. Outside strict mode the device
+  stays online; "airgapped" here means "excluded from every cloud path".
 
 ---
 
@@ -76,12 +77,12 @@ not only sync:
 | L1 | Cloud sync (sync15 / sync v3–v4 protocol) | Core problem. Sync exclusion plus a network tripwire (§4). |
 | L2 | Vanilla xochitl at boot (XOVI not yet started) syncs everything in its data directory | At-rest vault outside xochitl's directory (§4.3). |
 | L3 | OS update reboots into a new rootfs without our hooks | Same as L2, and the version allowlist keeps us inert on unknown builds. |
-| L4 | Share / export / send by email / Google Drive / Dropbox / OneDrive integrations | QML patch hides these actions for airgapped docs, and the tripwire backs this up. |
+| L4 | Share / export / send by email / Google Drive / Dropbox / OneDrive integrations | **Decision:** local USB export stays available. Cloud-backed actions (email, integrations, anything that uploads) are hidden by a QML patch, and the tripwire backs this up. |
 | L5 | Handwriting-to-text conversion and other cloud-backed features (including any AI features in the current firmware) | QML patch hides or disables them; tripwire **[verify which endpoints are used]**. |
 | L6 | Screen Share to the desktop app | Optional: block or warn while an airgapped doc is open. |
 | L7 | "Duplicate" creates a new UUID that would sync | The duplicate inherits airgapped status via the creation hook, or the action is hidden. |
 | L8 | Copy/paste or move pages into a synced notebook | User intent. Show a one-time warning; don't block. |
-| L9 | USB web interface (`10.11.99.1`) | Local only. Hide airgapped docs from it by default (setting). |
+| L9 | USB web interface (`10.11.99.1`) | Local only. **Decision:** airgapped docs stay visible and downloadable there, like any other notebook. |
 | L10 | Crash reports / log upload to reMarkable support | **[verify]** whether xochitl uploads crash dumps or logs that may contain names or page data. Document the residual risk or block the endpoint. |
 
 ---
@@ -201,7 +202,8 @@ traffic in both directions:
 - Inbound: re-insert airgapped entries into the server's index before xochitl
   sees it, and map server root hashes back to local ones.
 - If this is done wrong, xochitl may decide the doc was "deleted remotely" and
-  delete it locally, so it needs heavy testing against a test account. It's
+  delete it locally, so it needs heavy testing (see §8 for doing this safely
+  on your main account). It's
   also tied to protocol details that reMarkable changes (v3 → v4 and so on).
 
 **S3: Degraded mode (last resort).**
@@ -231,8 +233,9 @@ and cloud features we didn't know about.
   notice in the manager app and a toast via QML.
 - **Fail closed:** if the tripwire can't inspect a body (streamed
   `QIODevice`, compressed), it buffers the body. If buffering fails, it blocks.
-- Debug builds have an "audit" mode that logs and doesn't block. It runs only
-  against a test account.
+- Debug builds have an "audit" mode that logs and doesn't block. Because
+  development runs on your main account (§8), audit mode is used only with
+  dummy-content notebooks, and never with S2's rewriting turned on.
 
 ### 4.6 Creation flow (no leak window)
 
@@ -253,6 +256,26 @@ and cloud features we didn't know about.
 "Duplicate" of an airgapped doc goes through the same arming, so the copy is
 airgapped too (L7).
 
+### 4.7 Strict mode (radio off while an airgapped notebook is open)
+
+- Setting in the manager app: **on by default**.
+- On opening an airgapped notebook: remember the current Wi-Fi state, then
+  turn Wi-Fi off. Prefer xochitl's own Wi-Fi toggle, driven from QML, so the
+  status bar and settings stay consistent. Fall back to `rfkill` or the
+  network service if the QML route isn't reachable **[verify which network
+  stack the Paper Pro uses]**.
+- On closing it: restore Wi-Fi only if it was on before *and* no other
+  airgapped notebook is open.
+- While it's open: block turning Wi-Fi back on from quick settings, or show
+  "Close the airgapped notebook to reconnect". Pick one in M3 depending on
+  what the QML allows.
+- Crash or power loss while open: Wi-Fi simply stays off, which is the safe
+  side. The manager app shows "Wi-Fi was left off by strict mode".
+- The tripwire stays active the whole time. Strict mode is an extra layer,
+  not a replacement.
+- Side effect: normal notebooks don't sync while an airgapped one is open.
+  They catch up when it closes.
+
 ---
 
 ## 5. UI work (qt-resource-rebuilder `.qmd` patches)
@@ -266,7 +289,8 @@ Milestone 0 dumps xochitl's QML and maps these targets **[verify each]**:
 | Library list delegate | Replace the notebook-type icon with the airgap icon. |
 | Per-document sync status indicator | Hide "not synced / pending" for airgapped docs and show the airgap icon. Otherwise the doc looks permanently out of sync. |
 | Notebook toolbar / title area | Small airgap glyph while the notebook is open. |
-| Share / export / email / integrations menus | Hidden or disabled for airgapped docs, with the label "Airgapped – export disabled". |
+| Share / export / email / integrations menus | Local USB export stays. Cloud-backed entries (email, integrations) are hidden or disabled, with the label "Airgapped – cloud sharing disabled". |
+| Wi-Fi toggle in quick settings | Strict mode (§4.7): locked or warned while an airgapped notebook is open. |
 | Convert handwriting / other cloud features | Hidden or disabled for airgapped docs. |
 | Document context menu | Add "Airgap info…", which opens the manager app at that doc. |
 | Search results, folder views, Favourites, Tags | Same badge as grid and list views. |
@@ -298,11 +322,8 @@ most uncertainty.
 
 ### M0: Reconnaissance and go/no-go (3–5 days)
 
-- [ ] Use a **separate test reMarkable account** for all development. Optionally
-      point the tablet at a self-hosted
-      [rmfakecloud](https://github.com/ddvk/rmfakecloud) to see every upload on
-      the server side. Check rmfakecloud's support for your firmware: its
-      README lists sync support up to 3.20.
+- [ ] **Decision:** development and testing run on your current reMarkable
+      account. Safety rules for this are in §8.
 - [ ] Record the firmware version and xochitl hash. Take a full backup of
       `/home/root/.local/share/remarkable/xochitl/`.
 - [ ] Dump xochitl's QML and locate every target in §5.
@@ -343,14 +364,17 @@ most uncertainty.
 - [ ] Soak test: 50+ sync cycles with airgapped and normal docs being edited
       at the same time; zero tripwire hits; normal docs sync both ways.
 - **Exit criteria:** normal sync is fully functional, and the cloud (checked
-  with rmapi or rmfakecloud) never shows an airgapped UUID or file hash.
+  with rmapi) never shows an airgapped UUID or file hash.
 
 ### M3: UI (3–5 days)
 
 - [ ] Icons designed and checked on the device at every size.
 - [ ] `.qmd` patches for every target in §5.
 - [ ] Creation flow (§4.6) and the duplicate flow.
-- [ ] Share/export and cloud-feature actions hidden for airgapped docs.
+- [ ] Cloud sharing and cloud-feature actions hidden for airgapped docs;
+      local USB export still works.
+- [ ] Strict mode (§4.7): Wi-Fi off on open, restored on close, quick-settings
+      toggle locked or warned.
 - **Exit criteria:** a user can create, use, duplicate, move to a folder,
   trash, and restore an airgapped notebook entirely from the stock UI, and the
   icon is correct everywhere.
@@ -366,8 +390,9 @@ most uncertainty.
       that the original stays in the cloud.
 - [ ] `release <uuid>`: un-airgap. Move the notebook from the vault into
       xochitl's directory and let it sync, after explicit confirmation.
-- [ ] `verify`: compare the registry against the cloud listing on the test or
-      real account, using a read-only listing.
+- [ ] `verify`: compare the registry against your account's cloud listing,
+      using a read-only listing.
+- [ ] Strict-mode setting and "Wi-Fi was left off" notice in the manager app.
 
 ### M5: Hardening, packaging, docs (3–5 days)
 
@@ -375,9 +400,9 @@ most uncertainty.
       hash. Document the steps: rebuild hashtab, update the allowlist, re-test.
 - [ ] Vellum package plus uninstall script. Uninstalling *never* deletes the
       vault, and it prints where the vault is.
-- [ ] Optional strict mode: radio off while an airgapped notebook is open.
-- [ ] Optional: block Screen Share while an airgapped notebook is open (L6);
-      hide airgapped docs from the USB web UI (L9).
+- [ ] Optional: block Screen Share while an airgapped notebook is open (L6).
+      With strict mode on, Screen Share is already cut off because Wi-Fi is
+      down.
 - [ ] User README: threat model, what "airgapped" does and doesn't mean,
       backup reminder.
 
@@ -412,7 +437,23 @@ airgap-notebook/
 - Registry: corruption and concurrent writes.
 - Tripwire matcher, using captured (sanitised) sync request fixtures from M0.
 
-**On-device scenarios, test account:**
+**Testing on your main account (decision 4).** A bug during development could
+upload a test notebook or disturb your real sync state, so:
+
+- Before M0, and before each milestone, take a full copy of
+  `/home/root/.local/share/remarkable/xochitl/` off the device.
+- Every development airgapped notebook holds dummy content only (for example
+  "AIRGAP-TEST-<n>" on each page). Real private notes go into airgapped
+  notebooks only after M2's soak test passes.
+- If a test notebook ever shows up in the cloud, delete it there and log the
+  cause as a failed test. That's the worst case with dummy content.
+- S2 (protocol rewriting), if chosen, is the one exception: it can corrupt the
+  sync tree or delete local docs. Run its first trials with Wi-Fi only
+  briefly on, a fresh backup, and a way to roll back (restore the backup and
+  re-sync). If that's not acceptable when we get there, a throwaway account
+  can be added just for S2.
+
+**On-device scenarios:**
 
 | # | Scenario | Pass condition |
 |---|---|---|
@@ -421,14 +462,16 @@ airgap-notebook/
 | T3 | Pull power mid-edit, boot vanilla | Same as T2; no partial files in xochitl's directory |
 | T4 | Simulated unknown firmware (hash not allowlisted) | Extension inert, notebook hidden, nothing in the cloud |
 | T5 | Duplicate the airgapped notebook | Copy is airgapped and badged |
-| T6 | Try share/export/convert on an airgapped notebook | Actions unavailable; tripwire log empty |
+| T6 | Try email/integrations/convert on an airgapped notebook | Cloud actions unavailable; local USB export works; tripwire log empty |
+| T6b | Open airgapped notebook with Wi-Fi on, then close it | Wi-Fi off while open, back on after close; quick-settings toggle locked or warned |
+| T6c | Kill xochitl while an airgapped notebook is open | Wi-Fi stays off; manager app reports it |
 | T7 | Deliberately break the sync filter (debug flag) | Tripwire blocks; cloud stays clean |
 | T8 | Move to folder → trash → restore → empty trash | Status preserved; empty trash removes vault files |
 | T9 | Backup → wipe vault → restore | Byte-identical notebook |
 | T10 | Long soak (S1/S2): 50+ syncs with concurrent edits | No tripwire hits; no local deletions; no sync loops |
 
 **Leak verification oracle:** after each scenario, list the account's cloud
-documents (rmapi or rmfakecloud) and search the server side for the airgapped
+documents (rmapi) and search the server side for the airgapped
 UUID *and* for the SHA-256 of each of its files. Any hit fails the test.
 
 ---
@@ -438,7 +481,8 @@ UUID *and* for the SHA-256 of each of its files. Any hit fails the test.
 | Risk | Likelihood | Impact | Mitigation |
 |---|---|---|---|
 | Sync engine can't be filtered cleanly (S1 fails) | Medium | High | S2 shim; S3 degraded mode; tripwire always on |
-| S2 rewrite confuses xochitl and causes local deletion | Medium | **Critical: data loss** | Test account only until the soak passes; backups; detect "remote deletion" of airgapped UUIDs and veto it |
+| S2 rewrite confuses xochitl and causes local deletion | Medium | **Critical: data loss** (main account in use) | Backups before every trial; dummy-content notebooks only; brief Wi-Fi windows; detect "remote deletion" of airgapped UUIDs and veto it; option to add a throwaway account just for S2 |
+| Strict mode leaves Wi-Fi off unexpectedly | Medium | Low | Manager-app notice; restore logic tracks the previous state |
 | OS update changes QML/protocol/symbols | High (every update) | Medium | Hash allowlist, inert on unknown builds, documented update procedure |
 | xochitl uses raw syscalls in places, bypassing libc hooks | Low–Medium | High | M0 strace audit; tripwire is a second layer |
 | Airgapped notebook lost (device failure, factory reset) | Medium | High | Backup is a core feature; reminder in the manager app |
@@ -452,12 +496,13 @@ or USB peer sync between two of your own devices without the cloud.
 
 ---
 
-## 10. Open questions for you
+## 10. Decisions
 
-1. When an airgapped notebook is open, should share/export be *hidden* or
-   *allowed with a warning*? Local USB export can be legitimate.
-2. Do you want strict mode (radio off while an airgapped notebook is open) in
-   v1?
-3. Should airgapped notebooks be hidden from the USB web interface by default?
-4. Is a self-hosted rmfakecloud acceptable as the M0/M2 test oracle, or do you
-   prefer a throwaway real reMarkable account?
+Recorded 2026-12-02.
+
+| # | Question | Decision | Where it applies |
+|---|---|---|---|
+| 1 | Share/export for airgapped notebooks | Local USB export is legitimate and stays available. Cloud-backed sharing is hidden. | §3 L4, §5, M3, T6 |
+| 2 | Strict mode in v1 | Yes. Setting, on by default. | §1, §4.7, M3, M4, T6b/T6c |
+| 3 | Hide airgapped notebooks from the USB web interface | No. They stay visible there. | §3 L9 |
+| 4 | Test account | Use the current account. | M0, §8, §9 |
